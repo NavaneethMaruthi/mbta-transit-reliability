@@ -2,3 +2,4 @@ data/
 .env
 *.docx.venv/
 What this project actually is.docx
+.DS_Store
