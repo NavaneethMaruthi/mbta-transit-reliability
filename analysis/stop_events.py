@@ -31,6 +31,15 @@ out of dwell statistics. Only typical patterns are used, because the
 timetable also contains the 20-22 Nov diversion trips, which end at
 Broadway and North Quincy.
 
+Boundary visits (version 5): a train's first visit of the service day has
+nothing before it, and its last has nothing after it, so the turnaround
+rule cannot judge them. A train waiting 19 minutes before entering service
+would otherwise count as a 19-minute dwell. These visits are flagged
+is_boundary and left out of dwell statistics. The dwell table also only
+shows platforms with at least 20 stops, since a "typical" value from a
+handful of visits is not reliable. Boundary visits are kept for
+headways: riders can still board a train entering service mid-line.
+
 Service days (version 4): a "day" is a Boston service day, 3:00 am to
 3:00 am local time, not a UTC calendar day. The raw files are organised by
 UTC date, so one service day is read from two folders and trimmed. Late
@@ -232,7 +241,9 @@ SELECT
     coalesce(next_visit_direction <> direction, false)
       OR coalesce(prev_visit_direction <> direction
                   AND prev_visit_station = station, false)  AS is_turnaround,
-    station IN (SELECT station FROM terminal_stations)       AS is_terminal_station
+    station IN (SELECT station FROM terminal_stations)       AS is_terminal_station,
+    prev_visit_direction IS NULL
+      OR next_visit_direction IS NULL                       AS is_boundary
 FROM neighbours
 """)
 
@@ -241,10 +252,11 @@ con.sql(f"COPY events TO '{OUT}' (FORMAT parquet)")
 
 print(f"Visits found, {ROUTE} Line, service day {DAY} (3 am to 3 am Boston):")
 con.sql("""
-    SELECT kind, is_turnaround, is_terminal_station, count(*) AS visits
+    SELECT kind, is_turnaround, is_terminal_station, is_boundary,
+           count(*) AS visits
     FROM events
     GROUP BY ALL
-    ORDER BY kind, is_turnaround, is_terminal_station
+    ORDER BY kind, is_turnaround, is_terminal_station, is_boundary
 """).show()
 
 if DAY == "2026-11-20":
@@ -277,7 +289,7 @@ if DAY == "2026-11-20":
         ORDER BY e.arrival_ts
     """).show(max_width=250)
 
-print("Longest typical dwell, excluding turnarounds and terminals:")
+print("Longest typical dwell, excluding turnarounds, terminals and boundary visits:")
 con.sql("""
     SELECT
         s.stop_name,
@@ -290,7 +302,9 @@ con.sql("""
     WHERE e.kind = 'stopped'
       AND NOT e.is_turnaround
       AND NOT e.is_terminal_station
+      AND NOT e.is_boundary
     GROUP BY ALL
+    HAVING count(*) >= 20
     ORDER BY median_dwell_s DESC, stops DESC
     LIMIT 10
 """).show()
