@@ -40,6 +40,16 @@ shows platforms with at least 20 stops, since a "typical" value from a
 handful of visits is not reliable. Boundary visits are kept for
 headways: riders can still board a train entering service mid-line.
 
+Flickers (version 6): sometimes the feed reports a train heading to the
+next stop and then back to the current one, so the stop goes X -> Y -> X
+in the same direction. That is physically impossible without reversing,
+so Y is dropped and the two halves of X are joined into one visit. Without
+this, X counted two departures, creating fake short headways: about 950
+extra departures at Downtown Crossing over 24 weekdays. Visits split by a
+gap of over 60 seconds are not joined, and a departure is never timed
+across such a gap: if the train vanished from the feed, its departure is
+unknown, not hours later.
+
 Service days (version 4): a "day" is a Boston service day, 3:00 am to
 3:00 am local time, not a UTC calendar day. The raw files are organised by
 UTC date, so one service day is read from two folders and trimmed. Late
@@ -171,7 +181,8 @@ ordered AS (
         lag(stop_id)   OVER w AS prev_stop,
         lag(direction) OVER w AS prev_direction,
         lag(ts)        OVER w AS prev_ts,
-        lead(ts)       OVER w AS next_ts
+        CASE WHEN lead(ts) OVER w - ts <= INTERVAL 60 SECOND
+             THEN lead(ts) OVER w END AS next_ts
     FROM route_rows
     WINDOW w AS (PARTITION BY vehicle_id ORDER BY ts)
 ),
@@ -200,14 +211,90 @@ visits AS (
         arg_min(trip_id, ts)                                 AS trip_id,
         count(*) FILTER (WHERE status = 'STOPPED_AT')        AS stopped_polls,
         min(ts) FILTER (WHERE status = 'STOPPED_AT')         AS first_stopped,
-        arg_max(next_ts, ts) FILTER (WHERE status = 'STOPPED_AT') AS after_last_stopped,
-        arg_max(next_ts, ts)                                 AS after_visit
+        arg_max_null(next_ts, ts) FILTER (WHERE status = 'STOPPED_AT') AS after_last_stopped,
+        arg_max_null(next_ts, ts)                            AS after_visit
     FROM numbered
     GROUP BY vehicle_id, visit_no
 ),
+pattern AS (
+    -- The stop goes X -> Y -> X in the same direction. A train cannot go
+    -- back to X without reversing, so this is a feed glitch.
+    SELECT
+        *,
+        coalesce(
+            lag(stop_id) OVER fw = lead(stop_id) OVER fw
+            AND stop_id <> lag(stop_id) OVER fw
+            AND lag(direction) OVER fw = direction
+            AND lead(direction) OVER fw = direction,
+            false
+        ) AS in_pattern
+    FROM visits
+    WINDOW fw AS (PARTITION BY vehicle_id ORDER BY visit_no)
+),
+flagged AS (
+    -- In X -> Y -> X -> Y (train at X, briefly reported at Y, back at X,
+    -- then really moves to Y), both middle visits match the pattern. Only
+    -- the first is the glitch; the second X is real.
+    SELECT
+        *,
+        in_pattern AND NOT coalesce(lag(in_pattern) OVER fw, false) AS is_flicker
+    FROM pattern
+    WINDOW fw AS (PARTITION BY vehicle_id ORDER BY visit_no)
+),
+kept AS (
+    -- Drop flicker visits. Note which visits came right after one, so the
+    -- two halves of X can be joined back together.
+    SELECT
+        *,
+        coalesce(lag(is_flicker) OVER fw, false) AS after_flicker
+    FROM flagged
+    WINDOW fw AS (PARTITION BY vehicle_id ORDER BY visit_no)
+    QUALIFY NOT is_flicker
+),
+kept_prev AS (
+    SELECT
+        *,
+        lag(stop_id)   OVER kw AS prev_kept_stop,
+        lag(direction) OVER kw AS prev_kept_direction
+    FROM kept
+    WINDOW kw AS (PARTITION BY vehicle_id ORDER BY visit_no)
+),
+regrouped AS (
+    -- Join a visit to the previous kept one only when a flicker separated
+    -- them and stop and direction match. Gap splits (over 60 s) are NOT
+    -- joined: a train lost from the feed for hours must stay split.
+    SELECT
+        *,
+        sum(CASE
+                WHEN after_flicker
+                 AND stop_id = prev_kept_stop
+                 AND direction = prev_kept_direction
+                THEN 0 ELSE 1
+            END) OVER (
+                PARTITION BY vehicle_id ORDER BY visit_no
+                ROWS UNBOUNDED PRECEDING
+            ) AS merged_no
+    FROM kept_prev
+),
+merged AS (
+    SELECT
+        vehicle_id,
+        min(visit_no)                                AS visit_no,
+        any_value(stop_id)                           AS stop_id,
+        any_value(direction)                         AS direction,
+        arg_min(label, visit_no)                     AS label,
+        arg_min(trip_id, visit_no)                   AS trip_id,
+        sum(stopped_polls)                           AS stopped_polls,
+        min(first_stopped)                           AS first_stopped,
+        max(after_last_stopped)                      AS after_last_stopped,
+        arg_max(after_visit, visit_no)               AS after_visit,
+        count(*) - 1                                 AS flickers_merged
+    FROM regrouped
+    GROUP BY vehicle_id, merged_no
+),
 with_station AS (
     SELECT v.*, coalesce(s.station, v.stop_id) AS station
-    FROM visits v
+    FROM merged v
     LEFT JOIN stops s USING (stop_id)
 ),
 neighbours AS (
@@ -243,12 +330,16 @@ SELECT
                   AND prev_visit_station = station, false)  AS is_turnaround,
     station IN (SELECT station FROM terminal_stations)       AS is_terminal_station,
     prev_visit_direction IS NULL
-      OR next_visit_direction IS NULL                       AS is_boundary
+      OR next_visit_direction IS NULL                       AS is_boundary,
+    flickers_merged
 FROM neighbours
 """)
 
 os.makedirs(OUT_DIR, exist_ok=True)
 con.sql(f"COPY events TO '{OUT}' (FORMAT parquet)")
+
+print("Flicker visits removed and merged back:",
+      con.sql("SELECT sum(flickers_merged) FROM events").fetchall()[0][0])
 
 print(f"Visits found, {ROUTE} Line, service day {DAY} (3 am to 3 am Boston):")
 con.sql("""
